@@ -1,4 +1,127 @@
+name: Build, Test, and Triage Failures
+
 on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+  issues: write # مطلوب فقط إذا كنت ستفتح Issue تلقائياً للمراجعة
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run build and tests
+        id: build_test
+        run: |
+          npm run build
+          npm test
+
+      # ==========================================
+      # خطوة التقاط الفشل وتحليل السبب المحتمل
+      # ==========================================
+      - name: Triage failure and send report for review
+        if: failure() # تعمل فقط إذا فشلت خطوة سابقة
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WEBHOOK_URL: ${{ secrets.TRIAGE_WEBHOOK_URL }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -e
+
+          # 1. جلب آخر 120 سطراً من سجلات التنفيذ عبر GitHub CLI وإخفاء الأنماط الحساسة الشائعة
+          RAW_LOG=$(gh run view "$RUN_ID" --repo "$REPO" --log-failed 2>/dev/null || true)
+          if [ -z "$RAW_LOG" ]; then
+            RAW_LOG="تعذر جلب سجل الفشل التفصيلي؛ راجع رابط التنفيذ مباشرة."
+          fi
+
+          CLEAN_LOG=$(printf "%s\n" "$RAW_LOG" \
+            | sed -E 's/(token|key|secret|password|authorization)[=:[[:space:]]]+[^[:space:]]+/\1=[REDACTED]/gi' \
+            | tail -n 120)
+
+          # 2. استنتاج السبب المحتمل بناءً على أنماط الأخطاء الشائعة
+          POSSIBLE_CAUSE="خطأ عام في البناء أو الاختبارات؛ يلزم فحص الأسطر الأخيرة من السجل."
+          if printf "%s" "$CLEAN_LOG" | grep -qiE "ERESOLVE|peer dep|npm ERR!|Cannot find module|ModuleNotFoundError|No matching distribution"; then
+            POSSIBLE_CAUSE="احتمال تعارض تبعيات (Dependencies) أو نقص حزمة/مسار استيراد أثناء التثبيت أو البناء."
+          elif printf "%s" "$CLEAN_LOG" | grep -qiE "EACCES|Permission denied|401 Unauthorized|403 Forbidden|authentication failed"; then
+            POSSIBLE_CAUSE="احتمال مشكلة في الصلاحيات أو انتهاء صلاحية رمز الوصول / مفتاح المصادقة."
+          elif printf "%s" "$CLEAN_LOG" | grep -qiE "ETIMEDOUT|ECONNRESET|ENOTFOUND|502 Bad Gateway|503 Service Unavailable|rate limit"; then
+            POSSIBLE_CAUSE="احتمال عطل شبكي مؤقت أو تأخر خدمة خارجية أو تجاوز حد الطلبات (Rate Limit)."
+          elif printf "%s" "$CLEAN_LOG" | grep -qiE "AssertionError|expect\(|FAIL |TypeError|SyntaxError"; then
+            POSSIBLE_CAUSE="احتمال خطأ برمجي أو فشل في تحقق اختبار (Test Assertion) بعد التعديلات الأخيرة."
+          fi
+
+          RUN_URL="https://github.com/$REPO/actions/runs/$RUN_ID"
+
+          # 3. إرسال التقرير إلى Webhook (مثل Slack / Discord / خدمة تحليل) إن وُجد
+          if [ -n "$WEBHOOK_URL" ]; then
+            PAYLOAD=$(jq -n \
+              --arg repo "$REPO" \
+              --arg branch "$BRANCH" \
+              --arg sha "$SHA" \
+              --arg url "$RUN_URL" \
+              --arg cause "$POSSIBLE_CAUSE" \
+              --arg log "$CLEAN_LOG" \
+              '{
+                text: ("❌ فشل البناء في *" + $repo + "* (`" + $branch + "` @ `" + ($sha[0:7]) + "`)\n*السبب المحتمل:* " + $cause + "\n*الرابط:* " + $url),
+                repository: $repo,
+                branch: $branch,
+                commit: $sha,
+                run_url: $url,
+                possible_cause: $cause,
+                log_excerpt: $log
+              }')
+            curl -sS -X POST -H "Content-Type: application/json" -d "$PAYLOAD" "$WEBHOOK_URL" || true
+          fi
+
+          # 4. فتح Issue للمراجعة البشرية وتجنب تكرار فتح Issue لنفس الفرع والسبب
+          EXISTING_ISSUE=$(gh issue list --repo "$REPO" --state open --label "ci-triage" --search "\"$BRANCH\" in:title" --json number --jq '.[0].number // empty')
+          BODY=$(cat <<EOF
+### ملخص الفشل
+* **المستودع / الفرع:** \`$REPO\` (\`$BRANCH\`)
+* **الـ Commit:** \`$SHA\`
+* **رابط التنفيذ:** $RUN_URL
+
+### السبب المحتمل
+$POSSIBLE_CAUSE
+
+### مقتطف من السجل (بعد التنظيف المبدئي)
+\`\`\`text
+$CLEAN_LOG
+\`\`\`
+EOF
+)
+          if [ -n "$EXISTING_ISSUE" ]; then
+            gh issue comment "$EXISTING_ISSUE" --repo "$REPO" --body "$BODY"
+          else
+            gh issue create --repo "$REPO" \
+              --title "CI Failure: $BRANCH (${SHA:0:7})" \
+              --body "$BODY" 2>/dev/null || \
+            gh issue create --repo "$REPO" \
+              --title "CI Failure: $BRANCH (${SHA:0:7})" \
+              --body "$BODY"
+          fi
+
+on
   pull_request:
   push:
     branches: [main]
